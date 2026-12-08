@@ -58,7 +58,10 @@ StatusLoaded** 时进入——已加载数据的实例不存在懒加载）。
 - 🔴 **扫描类接口懒加载报错**：`Collection.Range/Len/Cursor`、不可叠加道具的 `Collection.Count`、
   `Values.Len/All/Range`、`Document.Range` 靠 Select 拉不全，懒加载下写 `u.Error` 并返回空
   （`Cursor` 返回空数据集上的游标），不静默给半份——遍历里的发信 / 推送 / 直连写库这类管线外副作用，
-  请求后续失败也拦不住。可叠加道具的 `Count` 是单文档点查、`Document.Any` 是读主入口，照常可用
+  请求后续失败也拦不住。可叠加道具的 `Count` 是单文档点查、`Document.Any` 是读主入口，照常可用；
+  **`Any` 在 dataset 已释放（懒加载 release / reload 中途）时返回 nil 而非 panic**——旁观者路径
+  （gomcp 遍历在线玩家等）不持玩家请求生命周期，读到的句柄可能处于该态，调用方按 nil 兜底
+  （回归用例 `TestDocumentAnyNilAfterRelease`）。
   （读哪个先 Select 哪个）。回归用例见 `lazy_read_test.go`。
 
 - **什么时候需要自己实现 writer（Setter）**：判据是「miss 时能不能用**整文档 Insert** 兜底」。
