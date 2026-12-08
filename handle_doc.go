@@ -262,7 +262,13 @@ func (this *Document) Range(f func(k string, v any) bool) {
 	this.dataset.Range(f)
 }
 
+// Any 返回整文档数据快照。dataset 可能为 nil（RAMTypeNone 文档 release 后、reload 中途），
+// 未加载一律返回 nil 而非 panic——旁观者路径（gomcp 遍历在线玩家等）与业务路径并发读时
+// 只有这一道防线，调用方按 nil 兜底（同 Document nil 契约：空返 nil 勿返壳）。
 func (this *Document) Any() any {
+	if this.dataset == nil {
+		return nil
+	}
 	return this.dataset.Any()
 }
 

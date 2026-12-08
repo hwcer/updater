@@ -141,3 +141,25 @@ func TestDocumentFieldWholeFieldNormalizedToJSName(t *testing.T) {
 		}
 	}
 }
+
+// release（懒加载 RAMTypeNone 丢 dataset）/ reload 中途 dataset 为 nil 时 Any 必须返回 nil
+// 而非 panic——旁观者路径（gomcp 遍历在线玩家取 guid 等）与请求生命周期并发读句柄，
+// 修复前这里直接 SIGSEGV 崩整个进程（dev2 2026-12-08 playersOnline 事故）。
+func TestDocumentAnyNilAfterRelease(t *testing.T) {
+	model := &capDocModel{doc: &capDocRow{Gold: 7}}
+	mg := New()
+	mg.Config.IType = func(int32) int32 { return 9001 }
+	mg.Config.BulkWrite = func(*Updater) BulkWrite { return &offNoneBulk{} }
+	if err := mg.Register(ParserTypeDocument, RAMTypeAlways, model, testIType(9001)); err != nil {
+		t.Fatal(err)
+	}
+	u := mg.New(&managePlayer{uid: "any_nil_release_uid"})
+	if _, err := u.Loading(true); err != nil { // 懒加载：全部 handle 按 RAMTypeNone 运行
+		t.Fatal(err)
+	}
+	doc := u.Document("capDocModel")
+	u.Release() // 丢 dataset 不驻留
+	if v := doc.Any(); v != nil {
+		t.Fatalf("release 后 Any 应返回 nil，实际 %v", v)
+	}
+}
