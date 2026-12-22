@@ -40,6 +40,7 @@ type bwValuesModel struct {
 	data     map[int32]int64
 	setter   int
 	onGetter func()
+	onSetter func() //Setter 钩子,测试记录顺序用(与 onGetter 对称)
 }
 
 func (m *bwValuesModel) TableName() string { return "bw_values" }
@@ -66,6 +67,9 @@ func (m *bwValuesModel) Getter(_ *Updater, data *dataset.Values, keys []int32) e
 
 func (m *bwValuesModel) Setter(_ *Updater, bw BulkWrite, dirty dataset.Data, _ []int32) error {
 	m.setter++
+	if m.onSetter != nil {
+		m.onSetter()
+	}
 	bw.Update(m, dirty)
 	return nil
 }
@@ -86,7 +90,8 @@ func newBWRetryUpdater(t *testing.T, bw BulkWrite, model *bwValuesModel) *Update
 }
 
 // 🔴 提交失败后队列跨请求保留:Release 不丢弃;下次请求 Reset 先重试;
-// 数据库恢复后欠账与新增数据一起提交;成功后队列清理,不再重复提交。
+// 数据库恢复后残留先单独落库、新增数据另批提交(F2:新旧不进同一无序批);
+// 成功后队列清理,不再重复提交。
 func TestBulkWriteRetainedAcrossRequests(t *testing.T) {
 	model := &bwValuesModel{data: map[int32]int64{}}
 	bw := &bwRetryBulk{failN: 2} //前两次失败
@@ -103,7 +108,11 @@ func TestBulkWriteRetainedAcrossRequests(t *testing.T) {
 		t.Fatal("Release 不应丢弃提交失败的队列")
 	}
 
-	//请求2:Reset 重试欠账仍失败(DB未恢复),随后 DB 恢复,Submit 把欠账与新增一起提交
+	//请求2:Reset 重试欠账仍失败(DB未恢复);随后 DB 恢复,Submit 先单独落残留,
+	//再收敛新数据另批提交——顺序必须是 flush(submit) 先于 setter(F2 分离两批)
+	var order []string
+	bw.onSubmit = func() { order = append(order, "submit") }
+	model.onSetter = func() { order = append(order, "setter") }
 	u.Reset()
 	if bw.submits != 2 {
 		t.Fatalf("Reset 应重试遗留队列,Submit 次数=%d", bw.submits)
@@ -113,11 +122,16 @@ func TestBulkWriteRetainedAcrossRequests(t *testing.T) {
 	}
 	bw.failN = 0 //数据库恢复
 	u.Add(100, 5)
+	order = nil
 	if _, err := u.Submit(); err != nil {
 		t.Fatalf("恢复后 Submit 应成功:%v", err)
 	}
-	if bw.submits != 3 || model.setter != 2 {
-		t.Fatalf("恢复后应重发同一队列(submits=%d setter=%d)", bw.submits, model.setter)
+	if bw.submits != 4 || model.setter != 2 {
+		t.Fatalf("恢复后应分离两批:残留单独提交+新批提交(submits=%d setter=%d)", bw.submits, model.setter)
+	}
+	want := []string{"submit", "setter", "submit"}
+	if len(order) != 3 || order[0] != want[0] || order[1] != want[1] || order[2] != want[2] {
+		t.Fatalf("顺序应为 flush(submit)→setter→新批(submit),实际 %v", order)
 	}
 	if u.bulkWrite != nil {
 		t.Fatal("写库成功后应立即清理队列")
@@ -125,7 +139,7 @@ func TestBulkWriteRetainedAcrossRequests(t *testing.T) {
 
 	//请求3:队列已清,Reset 不应再产生提交
 	u.Reset()
-	if bw.submits != 3 {
+	if bw.submits != 4 {
 		t.Fatalf("队列已清,Reset 不应再提交,Submit 次数=%d", bw.submits)
 	}
 	u.Release()
@@ -283,5 +297,85 @@ func TestConsecutiveSubmitFailsTripDisaster(t *testing.T) {
 	}
 	if !monCalled {
 		t.Fatal("应启动数据库监控探测")
+	}
+}
+
+// 🔴 F2:残留提交失败时 Submit 立即回错,本次新 dirty 不被消费(setter 未跑),
+// 下轮「残留先行再来」;恢复后残留与新数据分离两批、终值正确
+func TestSubmitFlushResidualKeepsDirtyOnFailure(t *testing.T) {
+	model := &bwValuesModel{data: map[int32]int64{}}
+	bw := &bwRetryBulk{failN: 3} //请求1失败 + Reset重试失败 + Submit的flush失败
+	u := newBWRetryUpdater(t, bw, model)
+
+	//请求1:提交失败,队列保留
+	u.Reset()
+	u.Add(100, 10)
+	if _, err := u.Submit(); err == nil {
+		t.Fatal("第一次 Submit 应失败")
+	}
+	u.Release()
+
+	//请求2:Reset 重试仍失败;新改动 Submit 因 flush 失败回错——operator 未收敛未消费,
+	//Release 按既有请求回滚语义清掉本次改动(玩家看到失败+改动未发生,重试即可)
+	u.Reset()
+	setterBefore := model.setter
+	u.Add(100, 5)
+	if _, err := u.Submit(); err == nil {
+		t.Fatal("残留 flush 失败时 Submit 应回错")
+	}
+	if model.setter != setterBefore {
+		t.Fatalf("flush 失败时新 dirty 不应被消费(setter %d→%d)", setterBefore, model.setter)
+	}
+	u.Release()
+
+	//恢复后:新请求正常落库——flush 落残留在前,新数据另批在后
+	bw.failN = 0
+	u.Reset()
+	u.Add(100, 7)
+	if _, err := u.Submit(); err != nil {
+		t.Fatalf("恢复后 Submit 应成功:%v", err)
+	}
+	if model.setter != setterBefore+1 {
+		t.Fatalf("恢复后新数据应写入一次(setter %d→%d)", setterBefore, model.setter)
+	}
+}
+
+// 🔴 F2:Unload 时残留先单独落库(旧快照严格先于卸载写入),再提交本次新批——
+// 顺序为 flush(submit)→setter→新批(submit),两批分离。
+// 场景:请求1失败留下残留+脏已消费,此后又有新修改到达(未及 Submit)对象即被回收
+func TestUnloadFlushResidualSeparateBatch(t *testing.T) {
+	model := &bwValuesModel{data: map[int32]int64{}}
+	bw := &bwRetryBulk{failN: 1} //请求1失败;Unload 的 flush 成功
+	u := newBWRetryUpdater(t, bw, model)
+
+	u.Reset()
+	u.Add(100, 10)
+	if _, err := u.Submit(); err == nil {
+		t.Fatal("Submit 应失败留下残留")
+	}
+	u.Release()
+
+	//后续修改到达但未及 Submit(如 F2 下 flush 失败的请求:dirty 留在句柄而非消费进
+	//队列),Unload 时与残留共存。Add 只产生 operator,收敛进句柄脏区需跑一次 converge
+	u.Add(100, 5)
+	if err := u.converge(); err != nil {
+		t.Fatalf("converge:%v", err)
+	}
+
+	var order []string
+	bw.onSubmit = func() { order = append(order, "submit") }
+	model.onSetter = func() { order = append(order, "setter") }
+	if err := u.Unload(); err != nil {
+		t.Fatalf("Unload 应成功:%v", err)
+	}
+	if bw.submits != 3 {
+		t.Fatalf("Unload 应分离两批:flush残留+卸载新批(submits=%d)", bw.submits)
+	}
+	want := []string{"submit", "setter", "submit"}
+	if len(order) != 3 || order[0] != want[0] || order[1] != want[1] || order[2] != want[2] {
+		t.Fatalf("顺序应为 flush(submit)→setter→新批(submit),实际 %v", order)
+	}
+	if u.entity != nil || u.handles != nil {
+		t.Fatal("Unload 成功应完成销毁清理")
 	}
 }

@@ -178,17 +178,9 @@ func (u *Updater) Reload() error {
 	if u.Error != nil {
 		return u.Error
 	}
-	if u.bulkWrite != nil {
-		if err := u.bulkWrite.Submit(); err != nil {
-			if !onBulkWriteError(u, err) {
-				u.bulkWrite = nil //程序级错误重试无意义,丢弃队列后继续重载
-			} else {
-				return err
-			}
-		} else {
-			onSubmitResult(nil)
-			u.bulkWrite = nil
-		}
+	//残留队列先补交:保留待重试则中止重载,程序级已丢弃则继续(F2 统一走 flushResidual)
+	if retained, err := u.flushResidual(); retained {
+		return err
 	}
 	for _, w := range u.Handles() {
 		if err := w.reload(); err != nil {
@@ -341,18 +333,9 @@ func (u *Updater) Reset(t ...time.Time) {
 
 	//🔴 上次请求遗留的未落库队列先重试:数据库恢复后在**跨天重载(ModelReset)之前**清欠账,
 	//否则重载读到的旧值会被队列里陈旧的 $set 覆盖(载荷是绝对值语义,重载后内存已换基)。
-	//仍失败走 onBulkWriteError 统一分级(程序级错误丢弃队列),达到 BulkWriteMaxFails
-	//触发灾难保护,不阻断本次请求
-	if u.bulkWrite != nil {
-		if err := u.bulkWrite.Submit(); err != nil {
-			if !onBulkWriteError(u, err) {
-				u.bulkWrite = nil
-			}
-		} else {
-			onSubmitResult(nil)
-			u.bulkWrite = nil
-		}
-	}
+	//仍失败由 flushResidual 统一分级(程序级错误丢弃队列,达到 BulkWriteMaxFails 触发灾难
+	//保护),不阻断本次请求
+	_, _ = u.flushResidual()
 
 	for _, w := range u.Handles() {
 		w.reset()
@@ -588,6 +571,12 @@ func (u *Updater) Submit() (r []*operator.Operator, err error) {
 	if err = u.WriteAble(); err != nil {
 		return nil, err
 	}
+	//🔴 F2:残留队列先单独落库,新旧 op 不进同一无序批——否则跨轮同文档同字段的
+	//新旧 $set 终值不定(guild entity flush 2026-09-24 定案,2026-12-22 推广到 updater)。
+	//失败即回错,本次改动未被消费,由 Release 按既有请求回滚语义处理(玩家重试)
+	if _, err = u.flushResidual(); err != nil {
+		return nil, err
+	}
 	if err = u.converge(); err != nil {
 		return
 	}
@@ -617,6 +606,32 @@ func (u *Updater) Submit() (r []*operator.Operator, err error) {
 	r = u.dirty
 	u.dirty = nil
 	return
+}
+
+// flushResidual 先单独提交残留队列(上次 Submit/Unload 失败保留的旧快照):非 nil 必含
+// 失败 op(成功路径已置 nil)。不排空的话 unordered 批量里新旧 op 同字段并发执行,
+// 终值不定——guild entity flush 2026-09-24 定案,2026-12-22 F2 推广到 updater 路径。
+// 返回 retained=true 表示队列保留待重试,调用方应中止后续写入;err 在程序级分级
+// 丢弃时也非 nil,但队列已清、可安全继续——由调用方按各自语义取舍。
+// 测试模式(StatusTesting)只改内存不写库,残留一并丢弃(与 Submit/Unload 尾部对齐)
+func (u *Updater) flushResidual() (retained bool, err error) {
+	if u.bulkWrite == nil {
+		return false, nil
+	}
+	if u.status.Has(StatusTesting) {
+		u.bulkWrite = nil
+		return false, nil
+	}
+	if err = u.bulkWrite.Submit(); err != nil {
+		if !onBulkWriteError(u, err) {
+			u.bulkWrite = nil //程序级错误:分级已丢弃
+			return false, err
+		}
+		return true, err
+	}
+	onSubmitResult(nil)
+	u.bulkWrite = nil
+	return false, nil
 }
 
 // ParseId 通过OID 或者IID 获取iid。
@@ -716,6 +731,14 @@ func (u *Updater) Handles() (r []Handle) {
 // 🔴 仅供宿主框架回收实例时调用(yyds 由 daemon 经 Player.Unload 调):卸载后实例不可再用,
 // 业务层误调用会让持有它的一方当场 nil panic。要让内存跟上带外改库用 Reload
 func (u *Updater) Unload() (err error) {
+	//🔴 F2:残留队列先单独落库(旧快照严格先于本次卸载写入)。队列保留时中止卸载——
+	//实体不拆,重试 Unload 才有完整上下文;程序级已丢弃则照常继续拆,错误如实上抛
+	if retained, ferr := u.flushResidual(); ferr != nil {
+		if retained {
+			return ferr
+		}
+		err = ferr
+	}
 	hs := u.Handles()
 	for _, h := range slices.Backward(hs) {
 		if err = h.unload(); err != nil {
