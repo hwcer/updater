@@ -2,16 +2,9 @@ package updater
 
 import "sync/atomic"
 
-var (
-	writeSequence  atomic.Uint64
-	residualQueues atomic.Int64
-)
-
-// WriteSequence 进程内写入序号。仅用于判断核对结果是否过期，跨进程不能比较。
-func WriteSequence() uint64 { return writeSequence.Load() }
-
-// MarkWrite 非 updater 写入方在尝试提交前调用。失败、重试都使旧核对结果失效。
-func MarkWrite() { writeSequence.Add(1) }
+// residualQueues 全局残留批次数。同一队列重试多次只占一份——它是「还有多少
+// 批欠着没落库」的进程级事实,停服核对(F9)据此判定能否 READY。
+var residualQueues atomic.Int64
 
 // ResidualQueues 返回所有数据域仍保留的失败批次数。同一队列重试多次只占一份。
 func ResidualQueues() int64 { return residualQueues.Load() }
@@ -39,18 +32,51 @@ func (r *retryState) submit(u *Updater, queue *BulkWrite) error {
 	}
 	var err error
 	if !u.status.Has(StatusTesting) {
-		MarkWrite()
 		err = b.Submit()
 		if err == nil {
 			onSubmitResult(nil)
 		} else if onBulkWriteError(u, err) {
-			// 逐条裁决后可能已无失败项。只修正统计，仍由原有重试流程清理实例。
+			// 逐条处理后已经清空的批次仍返回本次错误，但不再保留空队列。
 			sized, ok := b.(interface{ Size() int })
-			r.set(!ok || sized.Size() > 0)
-			return err
+			if !ok || sized.Size() > 0 {
+				r.set(true)
+				return err
+			}
 		}
 	}
 	*queue = nil
 	r.set(false)
 	return err
+}
+
+// HasResidual 是否持有待重试的残留批次(共享队列或任一挂载独立队列)。
+// 停服准备的主动清欠账(yyds players.Flusher.Settle)据此挑选对象。
+func (u *Updater) HasResidual() bool {
+	if u.retry {
+		return true
+	}
+	for _, h := range u.Mounts.tables {
+		if h.retry {
+			return true
+		}
+	}
+	return false
+}
+
+// flushResidual 在开始新请求、重载或卸载前单独提交上一轮的残留队列(共享 bulkWrite
+// + 各挂载表独立队列——2026-12-22 补盲区:Mounts 残留原先无统一清偿点)。
+//
+// 任一批次失败就停止:旧写入未落地前不能读回旧值或追加新数据(跨轮同文档同字段的
+// 新旧 $set 在无序批里终值不定,guild entity flush 2026-09-24 定案,F2 推广)。
+// 测试模式(StatusTesting)只改内存不写库,队列在 retryState.submit 内一并丢弃。
+func (u *Updater) flushResidual() error {
+	if err := u.retry.submit(u, &u.bulkWrite); err != nil {
+		return err
+	}
+	for _, h := range u.Mounts.tables {
+		if err := h.retry.submit(u, &h.bulk); err != nil {
+			return err
+		}
+	}
+	return nil
 }

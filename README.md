@@ -31,18 +31,34 @@ Loading → Reset → 业务操作(Add/Sub/Set/Del/Get/Val) → Data(按需拉DB
 
 ```go
 u := updater.Default.New(player) // 单域用默认域；多域各自 mg.New(player)
-u.Loading()                // 加载全部数据
+if _, err := u.Loading(); err != nil {
+    return err
+}
 
-u.Reset()                  // 每次请求开始
-u.Add(1001, 100)           // 加 100 金币（num 支持 int32/int64）
-u.Sub(1002, 5)             // 扣 5 钻石
-u.Val(1001)                // 获取金币数值
-u.Get(1001)                // 获取原始数据
-ops, err := u.Submit()     // 校验+落库，返回变更列表
-u.Release()                // 请求结束，清理临时状态
-
-u.Unload()                // 玩家下线，强制刷盘
+// 每次请求都先检查 Reset 的返回值。
+request := func() ([]*operator.Operator, error) {
+    defer u.Release()
+    if err := u.Reset(); err != nil {
+        return nil, err
+    }
+    u.Add(1001, 100)       // 加 100 金币
+    u.Sub(1002, 5)         // 扣 5 钻石
+    u.Val(1001)            // 获取金币数值
+    u.Get(1001)            // 获取原始数据
+    return u.Submit()      // 校验、落库并返回变更列表
+}
+ops, err := request()
+if err != nil {
+    return err
+}
+return sendChanges(ops)    // 由调用方把变更同步给客户端
 ```
+
+玩家下线时另行调用 `u.Unload()` 并检查错误，卸载失败时保留实例供后续重试。
+
+共享批写或独立挂载批写失败时，可重试的操作保留到下一次 `Reset`。重试失败会拒绝本次请求，
+不会进入业务。同一请求再次调用 `Submit` 会返回原错误。懒加载转全量、`Reload` 和 `Unload`
+也会在读取或卸载前处理残留。批写已清空时仍返回当次错误，下一次请求不会重发空批次。
 
 ## 四种数据模型
 
@@ -106,7 +122,7 @@ Add(金币, 1000) → 当前 9500, 上限 10000
 
 | 级别 | 行为 |
 |------|------|
-| `SaveErrorTypeNone` | 忽略，等待下次同步 |
+| `SaveErrorTypeNone` | 返回错误，保留未完成的操作供下次重试 |
 | `SaveErrorTypeNetwork` | 启动数据库监控协程，30s 未恢复升级为灾难 |
 | `SaveErrorTypeProgram` | 丢弃 bulkWrite 队列不再重试（重试无意义），并记录日志 |
 | `SaveErrorTypeDisaster` | 拒绝所有写操作，直到 DB 恢复 |
@@ -128,7 +144,7 @@ u.On(updater.EventTypeVerify, func(u *updater.Updater) bool {
 |------|----------|
 | `EventTypeInit` | 首次 Loading 建好句柄与缓存后（在线/懒加载各一次，不保证数据已加载） |
 | `EventTypeLoaded` | 从数据库完整初始化成功时（首载、懒加载转正、Reload；局部按需拉取不算），监听须能承受重复触发 |
-| `EventTypeReset` | 每次 Reset |
+| `EventTypeReset` | 残留提交、灾难检查和句柄重置通过后 |
 | `EventTypeData` | Data 拉取前 |
 | `EventTypeVerify` | Verify 校验前（可能多次） |
 | `EventTypeSubmit` | Submit 提交前（可能多次） |

@@ -10,7 +10,7 @@ type EventFunc func(u *Updater)
 
 const (
 	EventTypeLoaded  EventType = -iota // 从数据库完整初始化成功时抛出：首次 Loading、懒加载转正（tryLoad）、Reload。按需拉取的局部数据（RAMTypeNone / 懒加载下 Select+Data）与跨天 ModelReset 重载不算；懒加载实例不抛。依赖整档数据的初始化（建索引、存量对账）挂这里，须能承受重复触发（Reload 会再抛，重建前先清空）
-	EventTypeReset                     // Reset 时必定触发，每次请求开始
+	EventTypeReset                     // Reset 时触发(每次请求开始):残留提交、灾难检查与句柄重置全部通过后才发;失败时本事件不触发
 	EventTypeData                      // Data 阶段前触发，仅 StatusChanged 时执行，可能多次
 	EventTypeVerify                    // Verify 阶段前触发，仅 StatusOperated 时执行，可能多次，可安全追加操作
 	EventTypeSubmit                    // Submit 收敛循环每轮触发，无错误时至少触发一次，可安全追加操作

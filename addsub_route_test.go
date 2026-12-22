@@ -6,9 +6,7 @@ import (
 	"github.com/hwcer/logger"
 )
 
-// 🔴 Add/Sub 路由失败与 0/负值一律静默跳过 + DEBUG 日志,不置 u.Error:
-// 策划表数值列大量留空(bong 主线重打 0/0 奖励、道具未填满等)属正常态,
-// 上抛会中断整次结算提交。排查靠 DEBUG 日志里的完整调用链(callerChain)。
+// Add/Sub 跳过无效参数和未注册模型，不设置 u.Error。
 
 func newMinimalUpdater(t *testing.T) *Updater {
 	t.Helper()
@@ -58,6 +56,36 @@ func TestAddSubInvalidArgsSkipSilently(t *testing.T) {
 	}
 	if _, err := u.Submit(); err != nil {
 		t.Fatalf("存在跳过操作时 Submit 不应失败:%v", err)
+	}
+}
+
+type debugSkipEntity struct{ reads int }
+
+func (e *debugSkipEntity) Id() string {
+	e.reads++
+	return "test"
+}
+
+// 通过 Id 的读取次数检查日志参数是否求值。只检查输出无法发现先捕栈再过滤的问题。
+func TestDebugSkipLevel(t *testing.T) {
+	defer logger.SetLevel(logger.GetLevel())
+	for _, tc := range []struct {
+		level logger.Level
+		want  int
+	}{
+		{logger.LevelTrace, 1},
+		{logger.LevelDebug, 1},
+		{logger.LevelInfo, 0},
+		{logger.LevelWarn, 0},
+		{logger.LevelError, 0},
+	} {
+		logger.SetLevel(tc.level)
+		e := &debugSkipEntity{}
+		u := &Updater{entity: e}
+		u.Add(0, 1)
+		if e.reads != tc.want {
+			t.Errorf("%v 级别读取 Id %d 次，预期 %d 次", tc.level, e.reads, tc.want)
+		}
 	}
 }
 

@@ -89,15 +89,15 @@ Loading → Reset → Business ops (Add/Sub/Set/Del) → Data (lazy DB fetch) �
 ```
 
 - `Loading` initializes handles based on registered models
-- `Reset` starts each request cycle, sets the clock, checks disaster state
-- `Submit` runs a convergence loop: `data → verify → submit` repeating until no more changes (capped at 100 iterations to prevent infinite loops)
-- `Release` clears per-request state; `Unload` flushes everything to DB on player logout
+- `Reset` 先重试共享队列和独立挂载队列的残留，再检查灾难状态、刷新时间并重置句柄。失败时返回错误并设置 `u.Error`，调用方必须跳过业务。
+- `Submit` 先循环执行数据读取和校验，收敛后只提交本次写入。同一请求内批写失败后再次提交直接返回错误。
+- `Release` 清理请求状态，`Reset` 失败也要执行。懒加载转全量、`Reload` 和 `Unload` 都先处理残留，避免读回旧数据或混合批次。
 
 ### 停服核对
 
-`WriteSequence()` 记录进程内实际调用批写 Submit 的次数，包含失败、重试、卸载尾批和独立挂载批次。
-直写方在尝试前调 `MarkWrite()`。序号变化会使先前核对结果失效，跨进程须同时核对进程标识。
-`ResidualQueues()` 统计各数据域保留的待重试批次数，同一队列反复失败只计一次。
+`ResidualQueues()` 统计各数据域保留的待重试批次数，同一队列反复失败只计一次——停服准备/退出
+核对的就绪判定数据源（2026-12-22 F9：写入序号 WriteSequence/MarkWrite 已取消——READY 结论的
+时效改由停写状态保证，READY 前写路径已全部关闭）。
 批写实现提供 `Size() int` 时，逐条裁决后已空的队列不计入。挂载被显式移除后不再有待重试队列。
 确定性丢弃数量由持久层单独提供。
 
@@ -180,7 +180,7 @@ coll.Update(id, dataset.Update{...})          // 产 operator：verify 写内存
 
 ### Updater 公开方法
 
-`Add`, `Sub`, `Get`, `Val`, `Select` — 通过 IID 路由到对应 Handle。`Add/Sub` 的 num 参数为 `any`，在 Updater 层统一通过 `dataset.ParseInt64` 转换为 `int64`。**`Add`/`Sub` 不报错不置 `u.Error`：`iid<=0`、`num<=0` 及路由失败（未注册模型等）一律打 DEBUG 日志（附 uid 与 `callerChain` 完整调用链）后跳过**——策划表数值列大量留空属正常态（如 bong 主线重打 0/0 奖励），上抛会中断整次结算。生产 INFO 级零开销（未开 DEBUG 不捕栈）。没有 `AddErr`/`SubErr` 变体（曾存在，2026-10-01 撤回）。
+`Add`、`Sub`、`Get`、`Val`、`Select` 通过 IID 路由到对应 Handle。`Add/Sub` 的 num 参数为 `any`，在 Updater 层统一通过 `dataset.ParseInt64` 转换为 `int64`。`iid<=0`、`num<=0` 或路由失败时，`Add/Sub` 跳过操作，不设置 `u.Error`。日志级别为 TRACE 或 DEBUG 时，跳过的操作会记录 DEBUG 日志，包含属主标识和调用链。INFO 及以上级别不采集调用栈。
 
 类型访问器: `Values()`, `Document()`, `Collection()`, `Virtual()` — 通过 name 或 IType ID 获取具体 Handle 实例。
 

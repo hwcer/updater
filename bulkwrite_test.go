@@ -108,21 +108,27 @@ func TestBulkWriteRetainedAcrossRequests(t *testing.T) {
 		t.Fatal("Release 不应丢弃提交失败的队列")
 	}
 
-	//请求2:Reset 重试欠账仍失败(DB未恢复);随后 DB 恢复,Submit 先单独落残留,
-	//再收敛新数据另批提交——顺序必须是 flush(submit) 先于 setter(F2 分离两批)
+	// 第二次请求被拒绝，即使库已恢复也要等下一次请求。
 	var order []string
 	bw.onSubmit = func() { order = append(order, "submit") }
 	model.onSetter = func() { order = append(order, "setter") }
-	u.Reset()
-	if bw.submits != 2 {
-		t.Fatalf("Reset 应重试遗留队列,Submit 次数=%d", bw.submits)
+	resetErr := u.Reset()
+	if resetErr == nil || u.Error != resetErr || bw.submits != 2 {
+		t.Fatalf("Reset 应拒绝访问，错误 %v，提交 %d 次", resetErr, bw.submits)
 	}
 	if u.bulkWrite == nil {
 		t.Fatal("重试失败后队列应继续保留")
 	}
 	bw.failN = 0 //数据库恢复
-	u.Add(100, 5)
+	if _, err := u.Submit(); err != resetErr || bw.submits != 2 {
+		t.Fatal("Submit 应返回原错误，不再重试")
+	}
+	u.Release()
 	order = nil
+	if err := u.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	u.Add(100, 5)
 	if _, err := u.Submit(); err != nil {
 		t.Fatalf("恢复后 Submit 应成功:%v", err)
 	}
@@ -137,7 +143,8 @@ func TestBulkWriteRetainedAcrossRequests(t *testing.T) {
 		t.Fatal("写库成功后应立即清理队列")
 	}
 
-	//请求3:队列已清,Reset 不应再产生提交
+	u.Release()
+	// 队列已清，后续 Reset 不应再产生提交。
 	u.Reset()
 	if bw.submits != 4 {
 		t.Fatalf("队列已清,Reset 不应再提交,Submit 次数=%d", bw.submits)
@@ -269,23 +276,25 @@ func TestConsecutiveSubmitFailsTripDisaster(t *testing.T) {
 	bw := &bwRetryBulk{failN: -1}
 	u := newBWRetryUpdater(t, bw, model)
 
-	//两个失败请求累计达到阈值(请求2的 Reset 重试也计一次)
-	for i := 0; i < 2; i++ {
-		u.Reset()
-		u.Add(100, 1)
-		u.Submit()
-		u.Release()
+	// 首次提交和下一次 Reset 的失败共同达到阈值。
+	u.Reset()
+	u.Add(100, 1)
+	u.Submit()
+	u.Release()
+	if err := u.Reset(); err == nil {
+		t.Fatal("重试失败应拒绝请求")
 	}
+	u.Release()
 	if disaster.Load() != 1 {
 		t.Fatalf("连续失败 %d 次(阈值 %d)应开启灾难保护", bulkWriteFails.Load(), BulkWriteMaxFails)
 	}
 
 	//灾难保护下 Reset 拒绝服务
-	u.Reset()
-	if u.Error == nil {
-		t.Fatal("灾难保护下 Reset 应置 ErrServerDeniedService")
+	other := newBWRetryUpdater(t, bw, model)
+	if err := other.Reset(); err != ErrServerDeniedService {
+		t.Fatalf("灾难保护应拒绝无残留的请求，实得 %v", err)
 	}
-	u.Release()
+	other.Release()
 
 	//监控协程探测数据库健康后自动解除
 	deadline := times.Now().Add(3 * time.Second)
@@ -298,46 +307,70 @@ func TestConsecutiveSubmitFailsTripDisaster(t *testing.T) {
 	if !monCalled {
 		t.Fatal("应启动数据库监控探测")
 	}
+	bw.failN = 0
+	if err := u.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	u.Release()
 }
 
-// 🔴 F2:残留提交失败时 Submit 立即回错,本次新 dirty 不被消费(setter 未跑),
-// 下轮「残留先行再来」;恢复后残留与新数据分离两批、终值正确
-func TestSubmitFlushResidualKeepsDirtyOnFailure(t *testing.T) {
+func TestResetRejectsBeforeRequestStarts(t *testing.T) {
 	model := &bwValuesModel{data: map[int32]int64{}}
-	bw := &bwRetryBulk{failN: 3} //请求1失败 + Reset重试失败 + Submit的flush失败
+	bw := &bwRetryBulk{failN: 2}
 	u := newBWRetryUpdater(t, bw, model)
-
-	//请求1:提交失败,队列保留
-	u.Reset()
+	start := time.Unix(1000, 0)
+	if err := u.Reset(start); err != nil {
+		t.Fatal(err)
+	}
 	u.Add(100, 10)
-	if _, err := u.Submit(); err == nil {
-		t.Fatal("第一次 Submit 应失败")
+	_, first := u.Submit()
+	if first == nil {
+		t.Fatal("首次提交应失败")
+	}
+	if _, err := u.Submit(); err != first || bw.submits != 1 {
+		t.Fatal("同一请求不能重试失败批次")
 	}
 	u.Release()
-
-	//请求2:Reset 重试仍失败;新改动 Submit 因 flush 失败回错——operator 未收敛未消费,
-	//Release 按既有请求回滚语义清掉本次改动(玩家看到失败+改动未发生,重试即可)
-	u.Reset()
-	setterBefore := model.setter
-	u.Add(100, 5)
-	if _, err := u.Submit(); err == nil {
-		t.Fatal("残留 flush 失败时 Submit 应回错")
+	if _, err := u.Submit(); err == nil || bw.submits != 1 {
+		t.Fatal("跳过 Reset 不能提交残留")
 	}
-	if model.setter != setterBefore {
-		t.Fatalf("flush 失败时新 dirty 不应被消费(setter %d→%d)", setterBefore, model.setter)
+
+	resets := 0
+	u.On(EventTypeReset, func(*Updater) bool { resets++; return true })
+	next := start.Add(24 * time.Hour)
+	if err := u.Reset(next); err == nil || resets != 0 || u.now != start {
+		t.Fatal("重试失败不能触发重置事件或推进请求时间")
+	}
+	if err := u.Reset(next); err == nil || bw.submits != 2 {
+		t.Fatal("同一请求重复 Reset 不能再次写库")
 	}
 	u.Release()
+	if u.last != start || u.Error != nil {
+		t.Fatal("拒绝请求后应清理错误并保留时间基准")
+	}
+	if err := u.Reset(next); err != nil || resets != 1 || bw.submits != 3 {
+		t.Fatalf("恢复后应重新允许请求，错误 %v", err)
+	}
+	u.Release()
+}
 
-	//恢复后:新请求正常落库——flush 落残留在前,新数据另批在后
-	bw.failN = 0
-	u.Reset()
-	u.Add(100, 7)
-	if _, err := u.Submit(); err != nil {
-		t.Fatalf("恢复后 Submit 应成功:%v", err)
+func TestResetListenerFailureKeepsLastTime(t *testing.T) {
+	u := newBWRetryUpdater(t, &bwRetryBulk{}, &bwValuesModel{data: map[int32]int64{}})
+	last := u.last
+	rejected := errors.New("重置失败")
+	u.On(EventTypeReset, func(u *Updater) bool {
+		u.Error = rejected
+		return false
+	})
+	next := last.Add(24 * time.Hour)
+	if err := u.Reset(next); err != rejected {
+		t.Fatalf("应返回重置监听错误，实得 %v", err)
 	}
-	if model.setter != setterBefore+1 {
-		t.Fatalf("恢复后新数据应写入一次(setter %d→%d)", setterBefore, model.setter)
+	u.Release()
+	if err := u.Reset(next); err != nil || u.last != last || u.now != next {
+		t.Fatal("重置失败后应保留上次成功请求的时间基准")
 	}
+	u.Release()
 }
 
 // 🔴 F2:Unload 时残留先单独落库(旧快照严格先于卸载写入),再提交本次新批——
@@ -355,8 +388,7 @@ func TestUnloadFlushResidualSeparateBatch(t *testing.T) {
 	}
 	u.Release()
 
-	//后续修改到达但未及 Submit(如 F2 下 flush 失败的请求:dirty 留在句柄而非消费进
-	//队列),Unload 时与残留共存。Add 只产生 operator,收敛进句柄脏区需跑一次 converge
+	// 模拟卸载时既有残留批次又有尚未写入的脏数据。
 	u.Add(100, 5)
 	if err := u.converge(); err != nil {
 		t.Fatalf("converge:%v", err)

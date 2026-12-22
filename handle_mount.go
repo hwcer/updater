@@ -201,7 +201,7 @@ type Mount struct {
 	// bulk 上次 Submit 失败遗留的独立队列。dataset.Save 已消费脏标记、载荷已入队,
 	// 失败后直接丢弃等于改动永久丢失(内存新、库旧、再调 Submit 命中 Dirty()==0
 	// 静默空转)——挂在句柄上跨请求重试,载荷是绝对值语义可安全重发
-	bulk BulkWrite
+	bulk  BulkWrite
 	retry retryState
 	// itype 取自 ModelIType.IType(0)，取不到就是 0。
 	//
@@ -402,8 +402,10 @@ func (this *Mount) Remove(id ...string) {
 //	        本表若声明了 IType，就会出现"库变了、客户端不知道"，得自己补推
 //	玩家数据 完全不受影响，该回滚照样回滚
 //
-// ⚠️ **失败时内存已经是新值、库还是旧的**（verify 在落库之前）。别当没事发生：
-// 要么重试，要么 Mounts.Remove 整张表（Release 时摘除，下次请求重新从库加载）。
+// ⚠️ **失败时内存已经是新值、库还是旧的**（verify 在落库之前）。失败返回错误,
+// 独立队列留到下次 Reset 统一清偿(见 Updater.flushResidual);显式移除挂载
+//(Mounts.Remove,Release 时摘除)会放弃该队列。残留未清时再次 Submit 直接拒绝
+//(ErrServerDeniedService),与 Updater.Submit 同一状态机口径。
 //
 // ⚠️ 全局的 StatusOperated **不会**被清除：它是所有 handle 共用的一个标志，
 // 为了"我这张表校验过了"去清它，会让其它 handle 的待校验操作被整体跳过、
@@ -413,10 +415,8 @@ func (this *Mount) Submit() error {
 	if err := this.Updater.WriteAble(); err != nil {
 		return err
 	}
-	//🔴 上次失败的遗留队列先重试:载荷已在队、脏标记已消费,丢弃即永久丢改动。
-	//仍失败则本次不动(业务按返回的错误决定重试或 Mounts.Remove)
-	if err := this.retry.submit(this.Updater, &this.bulk); err != nil && this.bulk != nil {
-		return err
+	if this.bulk != nil {
+		return ErrServerDeniedService
 	}
 	if err := this.verify(); err != nil {
 		return err
@@ -439,6 +439,7 @@ func (this *Mount) Submit() error {
 	// 独立队列也按共享队列的错误分级决定是否保留。
 	this.bulk = bulk
 	if err := this.retry.submit(this.Updater, &this.bulk); err != nil {
+		this.Updater.Error = err
 		return err
 	}
 	//落库了才摘，与 submit() 同一条规矩(见 Remove)
@@ -602,13 +603,8 @@ func (this *Mount) loading() error {
 
 // reload 丢弃内存，下次 Select+Data 重新查库。
 //
-// 🔴 重载前先清欠账:遗留的失败队列载荷生成自旧内存状态,套着陈旧 $set 重载,
-// 下次 Submit 会把旧值盖回新读的数据(与 Updater.Reload 同一理)。提交失败保留
-// 队列并返回错误,数据库不可写时重载(Getter)必然同样失败
+// 独立队列已在 Updater.Reload 开始时统一处理。
 func (this *Mount) reload() error {
-	if err := this.retry.submit(this.Updater, &this.bulk); err != nil && this.bulk != nil {
-		return err
-	}
 	this.dataset = dataset.NewColl()
 	this.statement.reload()
 	return nil
@@ -625,11 +621,8 @@ func (this *Mount) release() {
 	this.dataset.Release()
 }
 
-// unload 玩家下线：刷盘。失败遗留队列一并冲账,成功才清
+// unload 残留已由 Updater.Unload 处理，这里只收集尚未提交的变更。
 func (this *Mount) unload() error {
-	if err := this.retry.submit(this.Updater, &this.bulk); err != nil && this.bulk != nil {
-		return err
-	}
 	return this.save()
 }
 

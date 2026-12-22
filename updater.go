@@ -43,10 +43,10 @@ type Updater struct {
 	entity    Entity               //数据属主（业务层实现，见 Entity）
 	status    Status               //状态位：Init/Submit/Changed/Operated
 	retry     retryState
-	lazy      bool                 //懒加载，不会强制加载数据，
-	manage    *Manage              //所属数据域：注册表/Config/域级事件缓存的宿主，见 Manage
-	handles   map[string]Handle    //已注册的数据 Handle（Document/Collection/Values）
-	bulkWrite BulkWrite            //共享 BulkWrite 实例:提交失败跨请求保留(由 Reset/Submit/Unload 重试),写库成功才清空
+	lazy      bool              //懒加载，不会强制加载数据，
+	manage    *Manage           //所属数据域：注册表/Config/域级事件缓存的宿主，见 Manage
+	handles   map[string]Handle //已注册的数据 Handle（Document/Collection/Values）
+	bulkWrite BulkWrite         // 共享批写队列，失败后由 Reset、Reload 或 Unload 处理残留
 
 	Cache         Cache       //自定义缓存数据
 	Error         error       //请求过程中的错误（业务码+参数，可直接作为回包错误下发）。建议经 Errorf 写入以携带业务码与 Args；字段零值即纯 nil 接口，读取/返回不再有 typed-nil 装箱陷阱
@@ -113,6 +113,9 @@ func (u *Updater) Errorf(format any, args ...any) *values.Message {
 // Save 将所有句柄当前的脏数据刷入共享 BulkWrite 队列(只入队,不提交;
 // 提交时机见 Submit / Unload / 下次请求 Reset 对遗留队列的重试语义)
 func (u *Updater) Save() (err error) {
+	if err = u.WriteAble(); err != nil {
+		return err
+	}
 	for _, w := range u.Handles() {
 		if err = w.save(); err != nil {
 			return
@@ -179,8 +182,10 @@ func (u *Updater) Reload() error {
 	if u.Error != nil {
 		return u.Error
 	}
-	//残留队列先补交:保留待重试则中止重载,程序级已丢弃则继续(F2 统一走 flushResidual)
-	if retained, err := u.flushResidual(); retained {
+	//🔴 残留队列先补交,失败即中止重载:遗留队列的载荷生成自旧内存状态,带着陈旧
+	//$set 重载会把旧值盖回新读的数据(绝对值语义);数据库不可写时重载(Getter)
+	//必然同样失败,中止不亏
+	if err := u.flushResidual(); err != nil {
 		return err
 	}
 	for _, w := range u.Handles() {
@@ -256,6 +261,13 @@ func (u *Updater) Loading(lazy ...bool) (status Status, err error) {
 	if len(lazy) > 0 && lazy[0] && !u.status.Has(StatusLoaded) {
 		u.lazy = true //仅仅当明确设置成懒加载，并且没有加载数据才会进入懒加载，如果已经加载了数据就不存在懒加载
 	} else if u.lazy {
+		// 转正的全量读取早于请求 Reset，不能先从库里读回旧值。
+		if u.Error != nil {
+			return u.status, u.Error
+		}
+		if err = u.flushResidual(); err != nil {
+			return u.status, err
+		}
 		//懒加载实例真上线（无参/在线加载）：清掉 lazy 恢复原始形态——GetRAMType()
 		//回到注册值、各 handle 的 loader 未置，下面的幂等分支走 tryLoad 重新全量预拉
 		u.lazy = false
@@ -275,9 +287,7 @@ func (u *Updater) Loading(lazy ...bool) (status Status, err error) {
 	//save 报出的 ErrBulkWriteNotInitialize 会被 submit 吞成一行 Alert，玩家一路正常玩、
 	//一行数据都没落库，重启才发现。
 	//
-	//它相当于"数据库连接"级别的配置（本项目在 model.start() 连完 Mongo 之后设），
-	//与其让每个句柄在运行期各自发明一套更严的行为，不如在玩家数据第一次加载时就拦下来：
-	//这时还没产生任何数据改动，报错干净。
+	// 首次加载前必须配置写入队列，避免在修改数据后才发现无法持久化。
 	if u.manage.Config.BulkWrite == nil {
 		return u.status, ErrBulkWriteNotInitialize
 	}
@@ -320,38 +330,53 @@ func (u *Updater) Loading(lazy ...bool) (status Status, err error) {
 	return u.status, nil
 }
 
-// Reset 重置,每次请求开始时调用
-func (u *Updater) Reset(t ...time.Time) {
+// Reset 开始一次请求,失败时拒绝进入业务(调用方仍须执行 Release 收尾)。
+//
+// 🔴 欠账清偿是请求准入条件(F2 修订,2026-12-22):上次提交失败的残留队列在这里重试,
+// 清不动(库不可写)就拒绝本次请求——比起放行业务、改完内存再在 Submit 摔一跤,
+// 在门口拒掉代价最小,且不污染时间基准(拒绝的请求不推进 u.now,失败回滚回 u.last)。
+// 达到 BulkWriteMaxFails 的灾难保护同样在此拦截(ErrServerDeniedService)。
+func (u *Updater) Reset(t ...time.Time) error {
+	if u.Error != nil {
+		return u.Error
+	}
+	// 在推进请求时间和跨期重载之前重试，拒绝的请求不能改变下次重置的时间基准。
+	if err := u.flushResidual(); err != nil {
+		u.Error = err
+		return err
+	}
+	if disaster.Load() > 0 {
+		u.Error = ErrServerDeniedService
+		return u.Error
+	}
+	var now time.Time
 	if len(t) > 0 {
-		u.now = t[0]
+		now = t[0]
 	} else {
-		u.now = times.Now()
+		now = times.Now()
 	}
-	if u.now.IsZero() {
-		_ = u.Errorf("获取系统时间失败")
+	if now.IsZero() {
+		return u.Errorf("获取系统时间失败")
 	}
-	u.status.Set(StatusSubmit) // 确保 Submit 收敛循环至少执行一次
-
-	//🔴 上次请求遗留的未落库队列先重试:数据库恢复后在**跨天重载(ModelReset)之前**清欠账,
-	//否则重载读到的旧值会被队列里陈旧的 $set 覆盖(载荷是绝对值语义,重载后内存已换基)。
-	//仍失败由 flushResidual 统一分级(程序级错误丢弃队列,达到 BulkWriteMaxFails 触发灾难
-	//保护),不阻断本次请求
-	_, _ = u.flushResidual()
-
+	u.now = now
+	u.status.Set(StatusSubmit)
 	for _, w := range u.Handles() {
 		w.reset()
+		if u.Error != nil {
+			break
+		}
 	}
-
-	if disaster.Load() > 0 {
-		u.Error = ErrServerDeniedService //存在灾难性错误，拒绝服务
-	} else {
+	if u.Error == nil {
 		u.Emit(EventTypeReset)
 	}
+	if u.Error != nil {
+		// 跨期重载或监听失败时，下一次请求仍要按原时间基准重置。
+		u.now = u.last
+	}
+	return u.Error
 }
 
-// Release 释放并返回所有已执行的操作,每次请求结束时调用
-// 无论有无错误,都应该执行Release
-// Release 返回的错误仅代表本次请求过程中某一步产生的错误,不代表Release本身有错误
+// Release 清理请求状态。即使 Reset 或 Submit 失败也必须调用。
 func (u *Updater) Release() {
 	u.Emit(EventTypeRelease)
 	u.last = u.now
@@ -362,8 +387,7 @@ func (u *Updater) Release() {
 	//🔴 StatusLoaded 必须跨请求保留（在线档 dataset 常驻，加载态不随请求清）：
 	//漏在保留集里会让第二个请求起 verify 判「未加载」跳过 Parse，内存流水线整体失效
 	u.status &= StatusInit | StatusLoaded | StatusTesting | StatusDevelop
-	//🔴 u.bulkWrite 不在这里清理:提交失败的队列要跨请求保留,
-	//由下次请求的 Reset / Submit / Unload 重试,写库成功才清空
+	// 只清理本次请求的错误，保留未完成的批写队列。
 	u.Error = nil
 	u.CreditAllowed = false
 	hs := u.Handles()
@@ -387,7 +411,8 @@ func (u *Updater) Emit(t EventType) {
 
 // Add 添加道具,num 支持 int32|int64。
 // 🔴 不报错不置 u.Error:iid<=0/num<=0(策划表数值列大量留空属正常态)与路由失败
-// 一律 DEBUG 日志(含完整调用链)后跳过——上抛会中断整次结算(bong 主线重打 0/0 奖励实锤)。
+// 一律 DEBUG 日志(含完整调用链)后跳过——上抛会中断整次结算(bong 主线重打 0/0
+// 奖励实锤)。
 func (u *Updater) Add(iid int32, num any) {
 	v := dataset.ParseInt64(num)
 	if iid <= 0 || v <= 0 {
@@ -415,17 +440,15 @@ func (u *Updater) Sub(iid int32, num any) {
 	}
 }
 
-// debugSkip 记录一次被跳过的写入操作(DEBUG 级),附 uid 与完整调用链。
-// 生产(INFO 级)零开销:未开 DEBUG 不格式化不捕栈。
+// debugSkip 仅在允许输出 DEBUG 日志时读取属主标识并采集调用栈。
 func (u *Updater) debugSkip(op string, iid int32, v int64) {
-	if logger.GetLevel() < logger.LevelDebug {
+	if logger.GetLevel() > logger.LevelDebug {
 		return
 	}
 	logger.Debug("updater %v %v skip, iid:%v num:%v, caller: %v", u.Id(), op, iid, v, callerChain())
 }
 
-// callerChain 返回自 Add/Sub 调用方起的完整调用链(短文件名:行号,"<-" 连接),
-// 用于定位跳过源头;仅 DEBUG 级会走到这里
+// callerChain 从 Add/Sub 的调用方开始，按调用顺序拼接短文件名和行号。
 func callerChain() string {
 	pcs := make([]uintptr, 32)
 	n := runtime.Callers(4, pcs)
@@ -560,24 +583,24 @@ func (u *Updater) verify(hs []Handle) (err error) {
 	return
 }
 
-// Submit 收敛循环执行 data→verify→submit 直到无新操作产生，最多100轮防止死循环
-// 返回本次请求所有操作的 Operator 列表，用于同步给前端
+// Submit 收敛循环执行 data→verify→submit 直到无新操作产生。
+// 返回本次请求所有操作的 Operator 列表,用于同步给前端。
 //
-// 🔴 bulkWrite 提交失败时实例**保留**(连同已入队操作,载荷是绝对值语义可安全重发),
-// 由下次请求的 Reset / Submit / Unload 重试,写库成功才清理;Release 不再丢弃
+// 🔴 不重试残留队列(F2 修订,2026-12-22):欠账清偿只发生在 Reset(请求准入)一处。
+// 这里发现还有残留(u.retry)说明跳过了 Reset 直接提交——状态机已被破坏,
+// 回 ErrServerDeniedService,而不是把新操作追加进旧批次(跨轮同文档同字段的新旧
+//$set 在无序批里终值不定,guild entity flush 2026-09-24 定案)。
 //
-// ⚠ 中途失败的分叉口径:任一句柄 h.submit() 返回错误(仅 RAMTypeNone 的 save 失败会上抛,
-// 其余句柄自吞为告警继续)即中止本轮 Submit —— 后续句柄不再落库,内存不回滚,属最终一致语义。
-// 先前句柄已入队共享 bulkWrite 的操作不受影响:队列保留待重试,不会丢。
+// ⚠ 中途失败的分叉口径:任一句柄 h.submit() 返回错误即中止本轮 Submit——后续
+// 句柄不再落库,内存不回滚,属最终一致语义;已入队共享 bulkWrite 的先前操作
+// 不受影响,队列保留待下次 Reset 重试,不丢。
 func (u *Updater) Submit() (r []*operator.Operator, err error) {
 	if err = u.WriteAble(); err != nil {
 		return nil, err
 	}
-	//🔴 F2:残留队列先单独落库,新旧 op 不进同一无序批——否则跨轮同文档同字段的
-	//新旧 $set 终值不定(guild entity flush 2026-09-24 定案,2026-12-22 推广到 updater)。
-	//失败即回错,本次改动未被消费,由 Release 按既有请求回滚语义处理(玩家重试)
-	if _, err = u.flushResidual(); err != nil {
-		return nil, err
+	// Release 后跳过 Reset 直接提交时也不能把新操作追加到残留批次。
+	if u.retry {
+		return nil, ErrServerDeniedService
 	}
 	if err = u.converge(); err != nil {
 		return
@@ -585,27 +608,18 @@ func (u *Updater) Submit() (r []*operator.Operator, err error) {
 	hs := u.Handles()
 	for _, h := range slices.Backward(hs) {
 		if err = h.submit(); err != nil {
+			u.Error = err
 			return
 		}
 	}
 	if err = u.retry.submit(u, &u.bulkWrite); err != nil {
+		u.Error = err
 		return
 	}
 	u.Emit(EventTypeSuccess)
 	r = u.dirty
 	u.dirty = nil
 	return
-}
-
-// flushResidual 先单独提交残留队列(上次 Submit/Unload 失败保留的旧快照):非 nil 必含
-// 失败 op(成功路径已置 nil)。不排空的话 unordered 批量里新旧 op 同字段并发执行,
-// 终值不定——guild entity flush 2026-09-24 定案,2026-12-22 F2 推广到 updater 路径。
-// 返回 retained=true 表示队列保留待重试,调用方应中止后续写入;err 在程序级分级
-// 丢弃时也非 nil,但队列已清、可安全继续——由调用方按各自语义取舍。
-// 测试模式(StatusTesting)只改内存不写库,残留一并丢弃(与 Submit/Unload 尾部对齐)
-func (u *Updater) flushResidual() (retained bool, err error) {
-	err = u.retry.submit(u, &u.bulkWrite)
-	return u.bulkWrite != nil, err
 }
 
 // ParseId 通过OID 或者IID 获取iid。
@@ -697,33 +711,25 @@ func (u *Updater) Handles() (r []Handle) {
 	return
 }
 
-// Unload 卸载实例:先把各句柄未落库的改动刷进数据库,成功后拆掉实体/句柄/挂载表,内存数据随之丢弃
-// (库里的数据不动;与 Loading 成对)。
-// 提交失败时队列保留、实体不拆,排除问题后再次调用 Unload 即可重试同一批(写库成功才清理)
-// 仅缓存模式下需要且必要执行。
+// Unload 卸载实例:先把各句柄未落库的改动刷进数据库,成功后拆掉实体/句柄/挂载表,
+// 内存数据随之丢弃(库里的数据不动;与 Loading 成对)。任一步失败保留实例与队列,
+// 排除问题后再次调用即可重试同一批;残留队列先于卸载写入单独落库(旧快照严格先行,
+// 同一无序批里新旧同字段终值不定)。
 //
-// 🔴 仅供宿主框架回收实例时调用(yyds 由 daemon 经 Player.Unload 调):卸载后实例不可再用,
-// 业务层误调用会让持有它的一方当场 nil panic。要让内存跟上带外改库用 Reload
-func (u *Updater) Unload() (err error) {
-	//🔴 F2:残留队列先单独落库(旧快照严格先于本次卸载写入)。队列保留时中止卸载——
-	//实体不拆,重试 Unload 才有完整上下文;程序级已丢弃则照常继续拆,错误如实上抛
-	if retained, ferr := u.flushResidual(); ferr != nil {
-		if retained {
-			return ferr
-		}
-		err = ferr
+// 🔴 仅供宿主框架回收实例时调用(yyds 由 daemon 经 Player.Unload 调):卸载后
+// 实例不可再用,业务层误调用会让持有它的一方当场 nil panic。要让内存跟上带外
+// 改库用 Reload。
+func (u *Updater) Unload() error {
+	if err := u.flushResidual(); err != nil {
+		return err
 	}
-	hs := u.Handles()
-	for _, h := range slices.Backward(hs) {
-		if e := h.unload(); e != nil {
-			return e
+	for _, h := range slices.Backward(u.Handles()) {
+		if err := h.unload(); err != nil {
+			return err
 		}
 	}
-	if e := u.retry.submit(u, &u.bulkWrite); e != nil {
-		if u.bulkWrite != nil {
-			return e
-		}
-		err = e
+	if err := u.retry.submit(u, &u.bulkWrite); err != nil {
+		return err
 	}
 	u.entity = nil
 	for _, op := range u.dirty {
@@ -732,7 +738,7 @@ func (u *Updater) Unload() (err error) {
 	u.handles = nil
 	u.Mounts.tables = nil
 	u.dirty = nil
-	return
+	return nil
 }
 
 // Dirty 设置脏数据,手动更新到客户端,不进行任何操作
