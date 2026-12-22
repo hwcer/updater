@@ -202,6 +202,7 @@ type Mount struct {
 	// 失败后直接丢弃等于改动永久丢失(内存新、库旧、再调 Submit 命中 Dirty()==0
 	// 静默空转)——挂在句柄上跨请求重试,载荷是绝对值语义可安全重发
 	bulk BulkWrite
+	retry retryState
 	// itype 取自 ModelIType.IType(0)，取不到就是 0。
 	//
 	// 🔴 它同时决定**产出的 operator 要不要走通用更新下发客户端**：非 0 才下发。
@@ -414,17 +415,8 @@ func (this *Mount) Submit() error {
 	}
 	//🔴 上次失败的遗留队列先重试:载荷已在队、脏标记已消费,丢弃即永久丢改动。
 	//仍失败则本次不动(业务按返回的错误决定重试或 Mounts.Remove)
-	if this.bulk != nil {
-		if err := this.bulk.Submit(); err != nil {
-			if !onBulkWriteError(this.Updater, err) {
-				this.bulk = nil //程序级错误重试无意义,丢弃后继续本次提交
-			} else {
-				return err
-			}
-		} else {
-			onSubmitResult(nil)
-			this.bulk = nil
-		}
+	if err := this.retry.submit(this.Updater, &this.bulk); err != nil && this.bulk != nil {
+		return err
 	}
 	if err := this.verify(); err != nil {
 		return err
@@ -444,20 +436,11 @@ func (this *Mount) Submit() error {
 	if err := this.dataset.Save(&mountBulkWrite{model: this.model, updater: this.Updater, bulk: bulk}); err != nil {
 		return err
 	}
-	//测试模式只改内存不写库，与 Updater.Submit 的口径一致:数据已经进了这份 bulk，
-	//丢掉不提交即可。
-	if this.Updater.status.Has(StatusTesting) {
-		return nil
-	}
-	if err := bulk.Submit(); err != nil {
-		//🔴 落库失败:dataset.Save 已消费脏标记、载荷已入这份独立 bulk,
-		//必须留在句柄上等下次 Submit 重试——直接丢弃等于改动永久丢失,
-		//业务按注释"要么重试"再调时 Dirty()==0 会静默空转
-		this.bulk = bulk
-		onBulkWriteError(this.Updater, err) //与共享队列同口径:计数/灾难保护+程序级分级
+	// 独立队列也按共享队列的错误分级决定是否保留。
+	this.bulk = bulk
+	if err := this.retry.submit(this.Updater, &this.bulk); err != nil {
 		return err
 	}
-	onSubmitResult(nil)
 	//落库了才摘，与 submit() 同一条规矩(见 Remove)
 	if len(this.remove) > 0 {
 		this.dataset.Remove(this.remove...)
@@ -623,16 +606,8 @@ func (this *Mount) loading() error {
 // 下次 Submit 会把旧值盖回新读的数据(与 Updater.Reload 同一理)。提交失败保留
 // 队列并返回错误,数据库不可写时重载(Getter)必然同样失败
 func (this *Mount) reload() error {
-	if this.bulk != nil {
-		if err := this.bulk.Submit(); err != nil {
-			if onBulkWriteError(this.Updater, err) {
-				return err
-			}
-			this.bulk = nil //程序级错误重试无意义
-		} else {
-			onSubmitResult(nil)
-			this.bulk = nil
-		}
+	if err := this.retry.submit(this.Updater, &this.bulk); err != nil && this.bulk != nil {
+		return err
 	}
 	this.dataset = dataset.NewColl()
 	this.statement.reload()
@@ -652,16 +627,8 @@ func (this *Mount) release() {
 
 // unload 玩家下线：刷盘。失败遗留队列一并冲账,成功才清
 func (this *Mount) unload() error {
-	if this.bulk != nil {
-		if err := this.bulk.Submit(); err != nil {
-			if onBulkWriteError(this.Updater, err) {
-				return err //保留队列,重试 Unload 才有完整上下文
-			}
-			this.bulk = nil
-		} else {
-			onSubmitResult(nil)
-			this.bulk = nil
-		}
+	if err := this.retry.submit(this.Updater, &this.bulk); err != nil && this.bulk != nil {
+		return err
 	}
 	return this.save()
 }

@@ -800,6 +800,7 @@ func (b *flakyBulk) Submit() error {
 // 标记、载荷已入队,旧实现把失败队列随作用域丢弃,业务按注释"要么重试"再调时
 // Dirty()==0 静默空转,改动永久丢失(内存新、库旧)。修复后队列挂在句柄上跨请求重试
 func TestMountSubmitFailureRetainsBulkForRetry(t *testing.T) {
+	base, seq := ResidualQueues(), WriteSequence()
 	u, _ := newMountUpdater(t)
 	m := newMountModel("row1")
 	coll, err := u.Mounts.Load(m)
@@ -826,6 +827,9 @@ func TestMountSubmitFailureRetainsBulkForRetry(t *testing.T) {
 	if err := coll.Submit(); err == nil {
 		t.Fatal("bulk.Submit 失败应返回错误")
 	}
+	if ResidualQueues() != base+1 || WriteSequence() != seq+1 {
+		t.Fatal("挂载独立提交失败应登记一次")
+	}
 	//第二次提交:遗留队列先重试成功(载荷已在队),本次无新脏数据
 	if err := coll.Submit(); err != nil {
 		t.Fatalf("重试 Submit 应成功:%v", err)
@@ -835,5 +839,8 @@ func TestMountSubmitFailureRetainsBulkForRetry(t *testing.T) {
 	}
 	if coll.bulk != nil {
 		t.Fatal("重试成功后遗留队列应清空")
+	}
+	if ResidualQueues() != base || WriteSequence() != seq+2 {
+		t.Fatal("挂载重试应增加序号并清除残留")
 	}
 }

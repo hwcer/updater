@@ -93,6 +93,14 @@ Loading → Reset → Business ops (Add/Sub/Set/Del) → Data (lazy DB fetch) �
 - `Submit` runs a convergence loop: `data → verify → submit` repeating until no more changes (capped at 100 iterations to prevent infinite loops)
 - `Release` clears per-request state; `Unload` flushes everything to DB on player logout
 
+### 停服核对
+
+`WriteSequence()` 记录进程内实际调用批写 Submit 的次数，包含失败、重试、卸载尾批和独立挂载批次。
+直写方在尝试前调 `MarkWrite()`。序号变化会使先前核对结果失效，跨进程须同时核对进程标识。
+`ResidualQueues()` 统计各数据域保留的待重试批次数，同一队列反复失败只计一次。
+批写实现提供 `Size() int` 时，逐条裁决后已空的队列不计入。挂载被显式移除后不再有待重试队列。
+确定性丢弃数量由持久层单独提供。
+
 ### 错误状态（Updater.Error）
 
 `Updater.Error` 的类型是 **`*values.Message`**（Code/Data/Args 三元组，实现 `error` 接口）——错误不止有文案，业务码与参数（Args）可直接随回包下发客户端，不必解字符串。

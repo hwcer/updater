@@ -42,6 +42,7 @@ type Updater struct {
 	dirty     []*operator.Operator //本次请求产生的操作列表，用于同步给客户端
 	entity    Entity               //数据属主（业务层实现，见 Entity）
 	status    Status               //状态位：Init/Submit/Changed/Operated
+	retry     retryState
 	lazy      bool                 //懒加载，不会强制加载数据，
 	manage    *Manage              //所属数据域：注册表/Config/域级事件缓存的宿主，见 Manage
 	handles   map[string]Handle    //已注册的数据 Handle（Document/Collection/Values）
@@ -373,6 +374,7 @@ func (u *Updater) Release() {
 	//(Data/verify/submit 一样不落)才摘除,短流程与长流程走同一条路。
 	for k, h := range u.Mounts.tables {
 		if h.unmount {
+			h.retry.set(false)
 			delete(u.Mounts.tables, k)
 		}
 	}
@@ -586,21 +588,8 @@ func (u *Updater) Submit() (r []*operator.Operator, err error) {
 			return
 		}
 	}
-	if u.bulkWrite != nil {
-		if u.status.Has(StatusTesting) {
-			u.bulkWrite = nil //测试模式只改内存不写库,直接丢弃
-		} else if err = u.bulkWrite.Submit(); err != nil {
-			//🔴 统一走 onBulkWriteError:失败计数/灾难保护 + 程序级错误丢弃队列
-			//(坏载荷每请求重发会累计到 BulkWriteMaxFails 拖垮全服)
-			if !onBulkWriteError(u, err) {
-				u.bulkWrite = nil
-				return
-			}
-			return //失败保留队列,等待重试
-		} else {
-			onSubmitResult(nil)
-			u.bulkWrite = nil //写库成功才清理
-		}
+	if err = u.retry.submit(u, &u.bulkWrite); err != nil {
+		return
 	}
 	u.Emit(EventTypeSuccess)
 	r = u.dirty
@@ -615,23 +604,8 @@ func (u *Updater) Submit() (r []*operator.Operator, err error) {
 // 丢弃时也非 nil,但队列已清、可安全继续——由调用方按各自语义取舍。
 // 测试模式(StatusTesting)只改内存不写库,残留一并丢弃(与 Submit/Unload 尾部对齐)
 func (u *Updater) flushResidual() (retained bool, err error) {
-	if u.bulkWrite == nil {
-		return false, nil
-	}
-	if u.status.Has(StatusTesting) {
-		u.bulkWrite = nil
-		return false, nil
-	}
-	if err = u.bulkWrite.Submit(); err != nil {
-		if !onBulkWriteError(u, err) {
-			u.bulkWrite = nil //程序级错误:分级已丢弃
-			return false, err
-		}
-		return true, err
-	}
-	onSubmitResult(nil)
-	u.bulkWrite = nil
-	return false, nil
+	err = u.retry.submit(u, &u.bulkWrite)
+	return u.bulkWrite != nil, err
 }
 
 // ParseId 通过OID 或者IID 获取iid。
@@ -741,23 +715,15 @@ func (u *Updater) Unload() (err error) {
 	}
 	hs := u.Handles()
 	for _, h := range slices.Backward(hs) {
-		if err = h.unload(); err != nil {
-			return
+		if e := h.unload(); e != nil {
+			return e
 		}
 	}
-	if u.bulkWrite != nil {
-		if u.status.Has(StatusTesting) {
-			u.bulkWrite = nil
-		} else if err = u.bulkWrite.Submit(); err != nil {
-			//失败保留队列并提前返回:实体不提前拆,重试 Unload 才有完整上下文;
-			//程序级错误分级丢弃(onBulkWriteError 返回 false)时队列已无意义,照常拆
-			if onBulkWriteError(u, err) {
-				return
-			}
-		} else {
-			onSubmitResult(nil)
-			u.bulkWrite = nil
+	if e := u.retry.submit(u, &u.bulkWrite); e != nil {
+		if u.bulkWrite != nil {
+			return e
 		}
+		err = e
 	}
 	u.entity = nil
 	for _, op := range u.dirty {
