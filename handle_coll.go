@@ -223,7 +223,10 @@ func (this *Collection) release() {
 	}
 }
 
-func (this *Collection) unload() (err error) {
+func (this *Collection) unload() error {
+	if this.dataset == nil {
+		return nil
+	}
 	return this.save()
 }
 

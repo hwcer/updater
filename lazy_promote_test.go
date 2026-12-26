@@ -73,6 +73,46 @@ func newPromoModels() (*promoCollModel, *promoValuesModel) {
 	return coll, vals
 }
 
+// 转正前重试旧批次时发生 panic，必须保留队列和懒加载状态，不能提前读库。
+func TestLazyPromoteRetainsResidualAfterPanic(t *testing.T) {
+	base := ResidualQueues()
+	coll, vals := newPromoModels()
+	mg := newPromoManage(t, coll, vals)
+	bw := &bwRetryBulk{failN: 1}
+	mg.Config.BulkWrite = func(*Updater) BulkWrite { return bw }
+	u := mg.New(&managePlayer{uid: "promo_retry"})
+	if _, err := u.Loading(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	u.BulkWrite()
+	if _, err := u.Submit(); err == nil {
+		t.Fatal("首次写入应失败")
+	}
+	u.Release()
+
+	bw.onSubmit = func() { panic("retry panic") }
+	if _, err := u.Loading(false); err == nil {
+		t.Fatal("重试 panic 应返回错误")
+	}
+	if !u.lazy || u.Loaded() || coll.full != 0 || vals.full != 0 {
+		t.Fatal("旧批次未清理时不得转正或触发全量读取")
+	}
+	if u.bulkWrite != bw || !u.HasResidual() || ResidualQueues() != base+1 || bw.submits != 2 {
+		t.Fatal("重试 panic 后应保留原批次且不重复计数")
+	}
+
+	bw.onSubmit = nil
+	if _, err := u.Loading(false); err != nil {
+		t.Fatal(err)
+	}
+	if !u.Loaded() || bw.submits != 3 || u.bulkWrite != nil || u.HasResidual() || ResidualQueues() != base {
+		t.Fatal("重试成功后应清空残留并完成转正")
+	}
+}
+
 // Init = 句柄与缓存就绪（懒加载/在线首载都发一次），Loaded = 从库完整初始化。懒加载首载只发 Init，
 // 转正必须补发 Loaded：依赖整档数据的派生状态（如物品索引）挂在 Loaded 上，不补就整个在线期为空。
 func TestLazyPromoteEmitsLoaded(t *testing.T) {

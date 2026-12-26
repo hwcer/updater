@@ -1,6 +1,12 @@
 package updater
 
-import "sync/atomic"
+import (
+	"fmt"
+	"runtime/debug"
+	"sync/atomic"
+
+	"github.com/hwcer/logger"
+)
 
 // residualQueues 全局残留批次数。同一队列重试多次只占一份——它是「还有多少
 // 批欠着没落库」的进程级事实,停服核对(F9)据此判定能否 READY。
@@ -69,12 +75,19 @@ func (u *Updater) HasResidual() bool {
 // 任一批次失败就停止:旧写入未落地前不能读回旧值或追加新数据(跨轮同文档同字段的
 // 新旧 $set 在无序批里终值不定,guild entity flush 2026-09-24 定案,F2 推广)。
 // 测试模式(StatusTesting)只改内存不写库,队列在 retryState.submit 内一并丢弃。
-func (u *Updater) flushResidual() error {
-	if err := u.retry.submit(u, &u.bulkWrite); err != nil {
+func (u *Updater) flushResidual() (err error) {
+	// 转正前重试写入时，panic 也按提交失败返回，保留原队列供下次重试。
+	defer func() {
+		if e := recover(); e != nil {
+			err = fmt.Errorf("flushResidual panic: %v", e)
+			logger.Alert("%v\n%s", err, debug.Stack())
+		}
+	}()
+	if err = u.retry.submit(u, &u.bulkWrite); err != nil {
 		return err
 	}
 	for _, h := range u.Mounts.tables {
-		if err := h.retry.submit(u, &h.bulk); err != nil {
+		if err = h.retry.submit(u, &h.bulk); err != nil {
 			return err
 		}
 	}

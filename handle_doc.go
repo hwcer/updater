@@ -192,7 +192,10 @@ func (this *Document) release() {
 	}
 }
 
-func (this *Document) unload() (err error) {
+func (this *Document) unload() error {
+	if this.dataset == nil {
+		return nil
+	}
 	return this.save()
 }
 

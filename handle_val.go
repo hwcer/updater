@@ -152,7 +152,10 @@ func (this *Values) release() {
 	}
 }
 
-func (this *Values) unload() (err error) {
+func (this *Values) unload() error {
+	if this.dataset == nil {
+		return nil
+	}
 	return this.save()
 }
 

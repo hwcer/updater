@@ -85,3 +85,57 @@ func TestLazyRAMTypeNone(t *testing.T) {
 		t.Fatal("在线档 release 后 dataset 应常驻（原始 RAMTypeAlways 语义, ram 字段从未被改写）")
 	}
 }
+
+// 回收在请求 Release 后执行。三个模型的 dataset 都已丢弃，失败批次仍须重试。
+func TestUnloadAfterRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ram   RAMType
+		lazy  bool
+		failN int
+	}{
+		{"Lazy", RAMTypeAlways, true, 0},
+		{"RAMTypeNone", RAMTypeNone, false, 0},
+		{"LazyResidual", RAMTypeAlways, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mg := New()
+			bw := &bwRetryBulk{failN: tc.failN}
+			mg.Config.IType = func(int32) int32 { return 9001 }
+			mg.Config.BulkWrite = func(*Updater) BulkWrite { return bw }
+			if err := mg.Register(ParserTypeValues, tc.ram, &bwValuesModel{}, testIType(9001)); err != nil {
+				t.Fatal(err)
+			}
+			if err := mg.Register(ParserTypeDocument, tc.ram, &offDocModel{}, testIType(9005)); err != nil {
+				t.Fatal(err)
+			}
+			if err := mg.Register(ParserTypeCollection, tc.ram, &capCollModel{}, capIType{id: 9003, stacked: true}); err != nil {
+				t.Fatal(err)
+			}
+			u := mg.New(&managePlayer{uid: "unload_uid"})
+			if _, err := u.Loading(tc.lazy); err != nil {
+				t.Fatal(err)
+			}
+			if err := u.Reset(); err != nil {
+				t.Fatal(err)
+			}
+			u.Add(100, 1)
+			if _, err := u.Submit(); (err != nil) != (tc.failN > 0) {
+				t.Fatalf("首次提交结果与预期不符: %v", err)
+			}
+			u.Release()
+			if u.Values(9001).dataset != nil || u.Document(9005).dataset != nil || u.Collection(9003).dataset != nil {
+				t.Fatal("Release 应丢弃全部非常驻模型的 dataset")
+			}
+			if err := u.Unload(); err != nil {
+				t.Fatal(err)
+			}
+			if bw.submits != 1+tc.failN || u.HasResidual() {
+				t.Fatalf("卸载只应重试残留批次，实际提交 %d 次，残留 %v", bw.submits, u.HasResidual())
+			}
+			if u.entity != nil || u.handles != nil {
+				t.Fatal("卸载成功后应清理实例")
+			}
+		})
+	}
+}
